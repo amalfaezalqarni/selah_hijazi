@@ -19,6 +19,9 @@ def render(user):
             return
         owner = st.selectbox(t("موظف المكالمة", "Agent on the call"), list(people), format_func=people.get)
     day = st.date_input(t("تاريخ المكالمة", "Call date"), date.today(), max_value=date.today())
+    a, b = st.columns(2)
+    customer = a.text_input(t("اسم العميل (اختياري)", "Customer name (optional)"))
+    phone = b.text_input(t("جوال العميل (اختياري)", "Customer phone (optional)"))
     files = st.file_uploader(t("اسحب الملفات هنا", "Drop audio files here"), type=["wav", "mp3", "m4a"],
                              accept_multiple_files=True)
     if files and st.button(t("ابدأ التحليل", "Analyze"), type="primary"):
@@ -27,6 +30,8 @@ def render(user):
                 try:
                     call_id, existed = process_recording(f.getvalue(), f.name, owner, day,
                                                          lambda ar, en: st.write(t(ar, en)))
+                    if not existed and len(files) == 1:      # بيانات العميل تخص ملف واحد
+                        db.set_customer(call_id, customer, phone)
                     db.log_upload(owner, f.name, f.size, "processed", call_id)
                     note = t(" (محللة من قبل)", " (already analyzed)") if existed else ""
                     status.update(label=f"✅ {f.name} → #{call_id}{note}", state="complete")

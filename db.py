@@ -14,10 +14,16 @@ CREATE TABLE IF NOT EXISTS calls(id INTEGER PRIMARY KEY, user_id INTEGER REFEREN
 CREATE TABLE IF NOT EXISTS reports(scope TEXT PRIMARY KEY, signature TEXT, body TEXT);
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, call_id INTEGER, author TEXT, at TEXT, body TEXT);
 CREATE TABLE IF NOT EXISTS documents(id INTEGER PRIMARY KEY, name TEXT, type TEXT, uploaded TEXT, content TEXT);
+CREATE TABLE IF NOT EXISTS training(user_id INTEGER, lesson TEXT, assigned_by TEXT DEFAULT '', score INTEGER,
+  done_at TEXT DEFAULT '', PRIMARY KEY(user_id, lesson));
 CREATE TABLE IF NOT EXISTS uploads(id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT, size INTEGER,
   uploaded TEXT, status TEXT, call_id INTEGER, error TEXT DEFAULT '');
 """
-NEW_COLUMNS = {"audio_path": "TEXT DEFAULT ''", "flagged": "INTEGER DEFAULT 0", "created": "TEXT DEFAULT ''"}
+NEW_COLUMNS = {"audio_path": "TEXT DEFAULT ''", "flagged": "INTEGER DEFAULT 0", "created": "TEXT DEFAULT ''",
+               "customer_name": "TEXT DEFAULT ''", "customer_phone": "TEXT DEFAULT ''"}
+PROFILE = ("full_name", "team", "job_title", "phone", "email", "shift", "join_date", "private_note", "timezone")
+USER_COLUMNS = {**{c: "TEXT DEFAULT ''" for c in PROFILE if c != "team"},
+                "active": "INTEGER DEFAULT 1", "is_demo": "INTEGER DEFAULT 0"}
 
 
 def query(sql, args=()):
@@ -28,6 +34,10 @@ def query(sql, args=()):
         for column, kind in NEW_COLUMNS.items():
             if column not in have:
                 con.execute(f"ALTER TABLE calls ADD COLUMN {column} {kind}")
+        have = {r["name"] for r in con.execute("PRAGMA table_info(users)")}
+        for column, kind in USER_COLUMNS.items():
+            if column not in have:
+                con.execute(f"ALTER TABLE users ADD COLUMN {column} {kind}")
         with con:
             return [dict(r) for r in con.execute(sql, args).fetchall()]
 
@@ -57,13 +67,98 @@ def login(username, password):
     if not rows:
         return None
     salt, digest = rows[0]["pw"].split("$")
-    if not hmac.compare_digest(digest, _hash(password, salt)):
+    if not hmac.compare_digest(digest, _hash(password, salt)) or not rows[0]["active"]:
         return None
     return {k: rows[0][k] for k in ("id", "username", "role", "team")}
 
 
 def users():
-    return query("SELECT id,username,role,team FROM users ORDER BY username")
+    cols = ", ".join(("id", "username", "role", "active", "is_demo", *PROFILE))
+    return query(f"SELECT {cols} FROM users ORDER BY username")
+
+
+def get_user(user_id):
+    return next((u for u in users() if u["id"] == user_id), None)
+
+
+def _boss(user):
+    if user["role"] != "supervisor":
+        raise PermissionError("supervisor only")
+
+
+def update_user(actor, user_id, **fields):
+    """المشرف يعدل كل بيانات الموظف. لا يقدر يوقف نفسه أو يغير دوره."""
+    _boss(actor)
+    allowed = {k: v for k, v in fields.items() if k in (*PROFILE, "username", "role", "active")}
+    if user_id == actor["id"]:
+        allowed.pop("role", None)
+        allowed.pop("active", None)
+    if "username" in allowed:
+        allowed["username"] = allowed["username"].strip()
+        if not allowed["username"]:
+            raise ValueError("username required")
+    if not allowed:
+        return
+    try:
+        query(f"UPDATE users SET {', '.join(k + '=?' for k in allowed)} WHERE id=?", (*allowed.values(), user_id))
+    except sqlite3.IntegrityError:
+        raise ValueError("username already exists or invalid role")
+
+
+def set_password(actor, user_id, password):
+    """المشرف لأي حساب، والمستخدم لحسابه فقط."""
+    if actor["id"] != user_id:
+        _boss(actor)
+    if len(password) < 8:
+        raise ValueError("password at least 8 characters")
+    salt = secrets.token_hex(16)
+    query("UPDATE users SET pw=? WHERE id=?", (f"{salt}${_hash(password, salt)}", user_id))
+
+
+def set_timezone(user, value):
+    query("UPDATE users SET timezone=? WHERE id=?", (value, user["id"]))
+
+
+def delete_user(actor, user_id):
+    """حذف نهائي للحساب وكل مكالماته."""
+    _boss(actor)
+    if user_id == actor["id"]:
+        raise ValueError("you cannot delete your own account")
+    query("DELETE FROM notes WHERE call_id IN (SELECT id FROM calls WHERE user_id=?)", (user_id,))
+    for table in ("calls", "uploads", "training"):
+        query(f"DELETE FROM {table} WHERE user_id=?", (user_id,))
+    query("DELETE FROM users WHERE id=?", (user_id,))
+
+
+def update_call(actor, call_id, **fields):
+    """المشرف: اسم العميل وجواله ونقل المكالمة لموظف ثاني."""
+    _boss(actor)
+    allowed = {k: v for k, v in fields.items() if k in ("customer_name", "customer_phone", "user_id")}
+    if allowed:
+        try:
+            query(f"UPDATE calls SET {', '.join(k + '=?' for k in allowed)} WHERE id=?", (*allowed.values(), call_id))
+        except sqlite3.IntegrityError:
+            raise ValueError("this employee already has the same call")
+
+
+def set_customer(call_id, name, phone):
+    query("UPDATE calls SET customer_name=?, customer_phone=? WHERE id=?", (name.strip(), phone.strip(), call_id))
+
+
+def training_for(user_id):
+    return {r["lesson"]: r for r in query("SELECT * FROM training WHERE user_id=?", (user_id,))}
+
+
+def assign_lesson(actor, user_id, lesson):
+    _boss(actor)
+    query("INSERT OR IGNORE INTO training(user_id,lesson) VALUES(?,?)", (user_id, lesson))
+    query("UPDATE training SET assigned_by=? WHERE user_id=? AND lesson=?", (actor["username"], user_id, lesson))
+
+
+def save_quiz(user, lesson, score):
+    query("INSERT OR IGNORE INTO training(user_id,lesson) VALUES(?,?)", (user["id"], lesson))
+    query("UPDATE training SET score=?, done_at=? WHERE user_id=? AND lesson=?",
+          (score, str(date.today()), user["id"], lesson))
 
 
 def text_hash(text):
