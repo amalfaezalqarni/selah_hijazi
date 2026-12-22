@@ -1,0 +1,13 @@
+streamlit>=1.50
+pandas>=2.1
+plotly
+requests
+pillow
+numpy
+faster-whisper==1.2.1
+av>=11,<17
+fpdf2>=2.8
+uharfbuzz
+pytest
+pypdf
+python-docx
